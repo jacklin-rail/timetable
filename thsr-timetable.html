@@ -478,6 +478,11 @@
     initDateTime();
     comboFrom = makeCombo($('comboFrom'), FROM_LIST);
     comboTo = makeCombo($('comboTo'), TO_LIST);
+    // 預設：起站左營、到站臺北（仍可自行更改）
+    [[comboFrom, '1070', '左營'], [comboTo, '1000', '臺北']].forEach(([c, id, name]) => {
+      c.selected = { id, name };
+      c.input.value = name;
+    });
     $('saveCredBtn').addEventListener('click', applyCreds);
 
     try {
