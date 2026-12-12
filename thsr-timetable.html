@@ -66,6 +66,8 @@
   .combo-item.sel { font-weight:bold; color:var(--primary); background:#fff4ec; }
 
   .result-section { margin-top:14px; }
+  #moreBtn { display:none; margin-top:14px; }
+  #moreMsg:empty { display:none; }
   .train-card { background:#fbf8f5; border-left:5px solid var(--primary); padding:8px 10px; margin-bottom:7px;
                 border-radius:4px; box-shadow:0 1px 3px rgba(0,0,0,.05); }
   .train-card.best { background:#e3f2fd; border-left-color:#1565c0; box-shadow:0 1px 4px rgba(21,101,192,.25); }
@@ -139,6 +141,8 @@
   </form>
 
   <div id="result" class="result-section"></div>
+  <div id="moreMsg" class="error"></div>
+  <button type="button" id="moreBtn">查詢下 5 班列車</button>
 
   <a class="book-link" href="https://irs.thsrc.com.tw/IMINT/" target="_blank" rel="noopener">🎫 前往高鐵訂票系統</a>
 
@@ -497,13 +501,124 @@
     $('credStatus').textContent = '請先輸入 Client ID 與 Client Secret。';
   });
 
-  // ---------- 送出查詢 ----------
+  // ---------- 送出查詢／下 5 班 ----------
+  const PAGE = 5;
+  let query = null;   // 目前這次查詢的條件與進度
+
+  // 依序往後載入每一天的班次，直到累積滿 need 班或沒有更多資料
+  async function loadTrains(q, need) {
+    while (q.pool.length < need && !q.end) {
+      const day = addDays(q.date, q.days);
+      let trains;
+      try {
+        trains = await fetchOD(q.from.id, q.to.id, day);
+      } catch (err) {
+        if (q.days > 0 && err.message === 'HTTP_404') { q.end = true; break; }
+        throw err;
+      }
+      q.days++;
+      if (!trains.length && q.days > 1) q.end = true;
+      q.pool = q.pool.concat(trains.filter(t => t.sortKey >= q.key))
+                     .sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+    }
+  }
+
+  // 產生一批（最多 5 班）的畫面
+  async function batchHtml(q, list) {
+    // 標示本批「最早抵達到站」的列車
+    let bestIdx = -1, bestKey = null;
+    list.forEach((t, i) => {
+      const k = `${t.nextDay ? addDays(t.date, 1) : t.date} ${t.arr}`;
+      if (bestKey === null || k < bestKey) { bestKey = k; bestIdx = i; }
+    });
+
+    // 準點／誤點（只有「今天」的班次有意義）
+    const todayStr = fmtDate(new Date());
+    if (!q.delay && list.some(t => t.date === todayStr)) q.delay = await getDelayInfo();
+    const delay = q.delay;
+    const dly = delay && !delay.ok ? delay.mins : 0;
+
+    let html = '';
+    if (q.shown === 0) {
+      html += `<h3>${esc(q.from.name)} ➔ ${esc(q.to.name)}　最近 ${list.length} 班列車：</h3>`;
+      if (delay && !delay.ok) {
+        html += `<div class="status late">🟠 <b>目前有誤點／異常通報</b>${dly ? `（約 ${dly} 分鐘）` : ''}<br>${delay.lines.join('<br>')}</div>`;
+      }
+      html += `<div style="font-size:.8rem;color:#1565c0;margin:0 0 6px;">藍色底＝每批班次中最早抵達${esc(q.to.name)}者</div>`;
+    } else {
+      html += `<h3>第 ${q.shown + 1}–${q.shown + list.length} 班：</h3>`;
+    }
+
+    list.forEach((t, idx) => {
+      const isBest = idx === bestIdx;
+      const bestTag = isBest ? `<span class="best-tag">最早抵達</span>` : '';
+      const dayTag = t.date !== q.date ? `<span class="date-tag">${t.date}</span>` : '';
+
+      let stHtml, d = 0;
+      if (t.date !== todayStr) {
+        stHtml = '<span class="st na">⚪ 非今日</span>';
+      } else if (delay === null) {
+        stHtml = '<span class="st na">⚪ 無法取得</span>';
+      } else if (delay.ok) {
+        stHtml = '<span class="st ok">🟢 準點</span>';
+      } else if (dly > 0) {
+        d = dly;
+        stHtml = `<span class="st late">🟠 誤點 ${dly} 分</span>`;
+      } else {
+        stHtml = '<span class="st late">🟠 有異常通報</span>';
+      }
+      const late = s => d > 0 ? `　<span style="color:#b34700">預計 ${addMin(s, d)}</span>` : '';
+
+      html += `
+        <div class="train-card${isBest ? ' best' : ''}">
+          <div class="train-header"><span>車次 ${esc(t.trainNo)}${dayTag}${bestTag}</span>${stHtml}</div>
+          <div class="train-info">
+            <b>離站時間（${esc(q.from.name)}）：</b>${t.dep}${late(t.dep)}<br>
+            <b>到站時間（${esc(q.to.name)}）：</b>${t.arr}${t.nextDay ? '<span class="date-tag">次日</span>' : ''}${late(t.arr)}<br>
+            <b>行車時間：</b>${durText(t.dep, t.arr)}<br>
+            <b>起點站：</b>${esc(t.from)} ➔ <b>終點站：</b>${esc(t.to)}
+          </div>
+        </div>`;
+    });
+    return `<div class="batch">${html}</div>`;
+  }
+
+  // 取出下一批並接在結果下方
+  async function showNext(q) {
+    let warn = null;
+    try {
+      await loadTrains(q, q.shown + PAGE);
+    } catch (err) {
+      if (q.pool.length <= q.shown) throw err;   // 一班都拿不到才算失敗
+      warn = err;
+    }
+    const list = q.pool.slice(q.shown, q.shown + PAGE);
+    if (list.length) {
+      const html = await batchHtml(q, list);
+      if (q.shown === 0) $('result').innerHTML = html;
+      else $('result').insertAdjacentHTML('beforeend', html);
+      q.shown += list.length;
+    }
+    if (warn) console.warn(warn);
+    const more = !q.end || q.pool.length > q.shown;
+    $('moreBtn').style.display = q.shown && more ? 'block' : 'none';
+    $('moreMsg').textContent = q.shown && !more ? '已無更多可查詢的班次。' : '';
+  }
+
+  function setBusy(busy) {
+    $('submitBtn').disabled = busy;
+    $('moreBtn').disabled = busy;
+    $('moreBtn').textContent = busy ? '⏳ 查詢中...' : '查詢下 5 班列車';
+  }
+
   $('searchForm').addEventListener('submit', async e => {
     e.preventDefault();
     const resultDiv = $('result');
-    const btn = $('submitBtn');
     const [targetDate, targetTime] = getDateTime();
-    const targetKey = `${targetDate} ${targetTime}`;
+
+    query = null;
+    $('moreBtn').style.display = 'none';
+    $('moreMsg').textContent = '';
 
     const from = comboFrom.selected, to = comboTo.selected;
     if (!from || !to) {
@@ -515,90 +630,38 @@
       return;
     }
 
-    btn.disabled = true;
+    setBusy(true);
     resultDiv.innerHTML = '<div class="loading">⏳ 正在查詢時刻表中...</div>';
+    query = { from, to, date: targetDate, key: `${targetDate} ${targetTime}`,
+              pool: [], days: 0, shown: 0, end: false, delay: null };
 
     try {
-      // 先查當天；不足 5 班再補隔天（最多補 2 天，隔天若無資料就停止）
-      let pool = [];
-      for (let i = 0; i < 3; i++) {
-        const day = addDays(targetDate, i);
-        let trains;
-        try {
-          trains = await fetchOD(from.id, to.id, day);
-        } catch (err) {
-          if (i === 0) throw err;
-          break;
-        }
-        pool = pool.concat(trains.filter(t => t.sortKey >= targetKey));
-        if (pool.length >= 5) break;
-      }
-
-      pool.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-      const top = pool.slice(0, 5);
-
-      if (!top.length) {
+      await showNext(query);
+      if (!query.shown) {
         resultDiv.innerHTML = '<div class="error">⚠️ 該時間點之後找不到從起站直達到站的列車。</div>';
-        return;
       }
-
-      // 標示「最早抵達到站」的列車
-      let bestIdx = -1, bestKey = null;
-      top.forEach((t, i) => {
-        const k = `${t.date} ${t.arr}`;
-        const kk = t.nextDay ? `${addDays(t.date, 1)} ${t.arr}` : k;
-        if (bestKey === null || kk < bestKey) { bestKey = kk; bestIdx = i; }
-      });
-
-      // 準點／誤點（只有「今天」的班次有意義）
-      const todayStr = fmtDate(new Date());
-      const delay = top.some(t => t.date === todayStr) ? await getDelayInfo() : null;
-      const dly = delay && !delay.ok ? delay.mins : 0;
-
-      let html = `<h3>${esc(from.name)} ➔ ${esc(to.name)}　最近 ${top.length} 班列車：</h3>`;
-      if (delay && !delay.ok) {
-        html += `<div class="status late">🟠 <b>目前有誤點／異常通報</b>${dly ? `（約 ${dly} 分鐘）` : ''}<br>${delay.lines.join('<br>')}</div>`;
-      }
-      html += `<div style="font-size:.8rem;color:#1565c0;margin:0 0 6px;">藍色底＝最早抵達${esc(to.name)}的班次</div>`;
-
-      top.forEach((t, idx) => {
-        const isBest = idx === bestIdx;
-        const bestTag = isBest ? `<span class="best-tag">最早抵達</span>` : '';
-        const dayTag = t.date !== targetDate ? `<span class="date-tag">${t.date}</span>` : '';
-
-        let stHtml, d = 0;
-        if (t.date !== todayStr) {
-          stHtml = '<span class="st na">⚪ 非今日</span>';
-        } else if (delay === null) {
-          stHtml = '<span class="st na">⚪ 無法取得</span>';
-        } else if (delay.ok) {
-          stHtml = '<span class="st ok">🟢 準點</span>';
-        } else if (dly > 0) {
-          d = dly;
-          stHtml = `<span class="st late">🟠 誤點 ${dly} 分</span>`;
-        } else {
-          stHtml = '<span class="st late">🟠 有異常通報</span>';
-        }
-        const late = s => d > 0 ? `　<span style="color:#b34700">預計 ${addMin(s, d)}</span>` : '';
-
-        html += `
-          <div class="train-card${isBest ? ' best' : ''}">
-            <div class="train-header"><span>車次 ${esc(t.trainNo)}${dayTag}${bestTag}</span>${stHtml}</div>
-            <div class="train-info">
-              <b>離站時間（${esc(from.name)}）：</b>${t.dep}${late(t.dep)}<br>
-              <b>到站時間（${esc(to.name)}）：</b>${t.arr}${t.nextDay ? '<span class="date-tag">次日</span>' : ''}${late(t.arr)}<br>
-              <b>行車時間：</b>${durText(t.dep, t.arr)}<br>
-              <b>起點站：</b>${esc(t.from)} ➔ <b>終點站：</b>${esc(t.to)}
-            </div>
-          </div>`;
-      });
-      resultDiv.innerHTML = html;
-
     } catch (err) {
       console.error(err);
       resultDiv.innerHTML = `<div class="error">❌ 查詢失敗：${explain(err)}</div>`;
     } finally {
-      btn.disabled = false;
+      setBusy(false);
+    }
+  });
+
+  $('moreBtn').addEventListener('click', async () => {
+    if (!query) return;
+    const count = $('result').children.length;
+    setBusy(true);
+    $('moreMsg').textContent = '';
+    try {
+      await showNext(query);
+      const added = $('result').children[count];
+      if (added) added.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      console.error(err);
+      $('moreMsg').textContent = `❌ 查詢失敗：${explain(err)}`;   // 已顯示的班次保留，可再按一次
+    } finally {
+      setBusy(false);
     }
   });
 </script>
